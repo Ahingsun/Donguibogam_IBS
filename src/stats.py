@@ -107,3 +107,53 @@ def hypergeom_sf(k, M, n, N):
     logs = [log_comb(n, i) + log_comb(M - n, N - i) - log_comb(M, N) for i in range(lo, hi + 1)]
     m = max(logs)
     return float(min(1.0, math.exp(m) * sum(math.exp(x - m) for x in logs)))
+
+
+# ---------------------------------------------------------------- added 2026-12-09 (second revision, reviewer 7)
+def min_rank(scores, tol=1e-9):
+    """Rank of each item: 1 + the number of items with a higher score, so that tied items share the lower rank
+    number (the rank convention of the index)."""
+    s = np.asarray(scores, float)
+    return 1 + (s[None, :] > s[:, None] + tol).sum(axis=1)
+
+
+def top_k_tied(scores, names, k):
+    """Items ranked k-th or higher by min_rank: items tied at the boundary are all included, so the set does not
+    depend on how ties are broken (reviewer 7-8: a tie-break by name made top-20 retention depend on the alphabet)."""
+    r = min_rank(scores)
+    return [n for n, x in zip(names, r) if x <= k]
+
+
+def _top_d_probability(s, tol=1e-9):
+    """P[item i is among the first d positions] for d = 1..n under uniform random tie-breaking: an item whose tie
+    group occupies positions lo..lo+g-1 is in the top d with probability clip((d - lo + 1)/g, 0, 1)."""
+    s = np.asarray(s, float)
+    n = len(s)
+    lo = min_rank(s, tol)
+    g = (np.abs(s[None, :] - s[:, None]) <= tol).sum(axis=1)
+    d = np.arange(1, n + 1)[:, None]
+    return np.clip((d - lo[None, :] + 1) / g[None, :], 0.0, 1.0)
+
+
+def rbo(a, b, p=0.9):
+    """Rank-biased overlap (Webber, Moffat & Zobel 2010) of two score vectors over the same items, higher score
+    ranked first, extrapolated to the full depth n: (1 - p) * sum_{d=1..n} p^(d-1) A_d + p^n, where A_d is the
+    overlap of the two top-d sets divided by d (A_n = 1). Ties: an item of a tie group counts toward depth d with the
+    share of the group's positions that lie at or above d, and the overlap at depth d is the sum over items of the
+    smaller of their two shares (ties broken as alike as possible in the two rankings), so that identical rankings
+    give 1 with or without ties and rankings without ties give the usual value. Exact, no sampling."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    n = len(a)
+    if n == 0:
+        return float("nan")
+    A = np.minimum(_top_d_probability(a), _top_d_probability(b)).sum(axis=1) / np.arange(1, n + 1)
+    return float((1 - p) * np.sum(p ** np.arange(n) * A) + p ** n)
+
+
+def spearman_ci(rho, n, z=1.959964):
+    """Approximate 95% interval of Spearman's rho: Fisher's z with the standard error 1.06/sqrt(n - 3) of
+    Fieller, Hartley and Pearson (1957)."""
+    if n <= 3 or not np.isfinite(rho) or abs(rho) >= 1:
+        return float("nan"), float("nan")
+    zr, se = math.atanh(rho), 1.06 / math.sqrt(n - 3)
+    return math.tanh(zr - z * se), math.tanh(zr + z * se)

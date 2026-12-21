@@ -1,6 +1,3 @@
-source_texts/
-data/
-decisions/
-d2/
+source_texts/*.txt
 outputs/
 __pycache__/

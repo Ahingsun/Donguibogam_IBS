@@ -1,0 +1,32 @@
+{
+  "title": "Donguibogam_IBS, analysis code and curated input tables, version R2",
+  "upload_type": "software",
+  "description": "Analysis code, curated input tables, adjudication record and rating key of the Donguibogam IBS study (Scientific Reports, second revision). The source text is not included, and SHA256SUMS_source_texts.txt lists the checksums of the 23 source files used.",
+  "creators": [
+    {
+      "name": "Lee, In-Seon"
+    },
+    {
+      "name": "Jung, Ji Hoon"
+    },
+    {
+      "name": "Kim, Junsuk"
+    },
+    {
+      "name": "Lee, Yu Jin"
+    },
+    {
+      "name": "Han, Yeo Jeong"
+    },
+    {
+      "name": "Kim, Jinsung"
+    },
+    {
+      "name": "Ko, Seok-Jae"
+    },
+    {
+      "name": "Ha, Na-Yeon"
+    }
+  ],
+  "version": "R2"
+}

@@ -13,7 +13,7 @@ from features import score
 KEYS = ["F", "E", "M", "R", "P", "T"]
 
 
-def weights_scenarios(w0, cfg):
+def weights_scenarios(w0, cfg, Z=None):
     base = dict(w0)
     total = sum(base.values())
 
@@ -36,23 +36,82 @@ def weights_scenarios(w0, cfg):
         w = {k: base[k] * f[i] for i, k in enumerate(KEYS)}
         s = sum(w.values())
         sc.append((f"random ±{int(d * 100)}% (seed {seed})", {k: v * total / s for k, v in w.items()}))
+    # 2026-12-09 (reviewers 6-4 and 7-4): weights from the stated order alone, and two data-driven weightings
+    sc.append(("rank-order-centroid weights for the stated order", roc_weights(base, total)))
+    if Z is not None:
+        sc.append(("entropy weights (data-driven)", entropy_weights(Z, total)))
+        sc.append(("CRITIC weights (data-driven)", critic_weights(Z, total)))
     return sc
 
 
+def roc_weights(w0, total=100.0):
+    """Rank-order-centroid weights w_k = (1/n) sum_{j=k..n} 1/j for the order of the components implied by w0
+    (F = E > M = R > P = T); components tied in that order share the mean of the centroid weights of their positions."""
+    n = len(KEYS)
+    cent = [sum(1 / j for j in range(k, n + 1)) / n for k in range(1, n + 1)]
+    order = sorted(KEYS, key=lambda k: (-w0[k], KEYS.index(k)))
+    out, i = {}, 0
+    while i < n:
+        j = i
+        while j + 1 < n and w0[order[j + 1]] == w0[order[i]]:
+            j += 1
+        for k in order[i:j + 1]:
+            out[k] = total * float(np.mean(cent[i:j + 1]))
+        i = j + 1
+    return out
+
+
+def entropy_weights(Z, total=100.0):
+    """Entropy weight method: p_im = z_im / sum_i z_im, e_m = -sum_i p_im ln p_im / ln n, weight proportional to 1 - e_m.
+    It favours components whose values are concentrated in few herbs."""
+    Z = np.asarray(Z, float)
+    n = Z.shape[0]
+    d = []
+    for m in range(Z.shape[1]):
+        x = Z[:, m]
+        s = x.sum()
+        if s <= 0:
+            d.append(0.0)
+            continue
+        p = x[x > 0] / s
+        d.append(1 - float(-(p * np.log(p)).sum() / math.log(n)))
+    d = np.array(d)
+    return {k: total * d[i] / d.sum() for i, k in enumerate(KEYS)}
+
+
+def critic_weights(Z, total=100.0):
+    """CRITIC (criteria importance through intercriteria correlation): each component rescaled to [0, 1] by its range,
+    weight proportional to SD_m * sum_k (1 - r_mk) with r the Pearson correlation, so that a component that varies
+    more and correlates less with the others weighs more."""
+    Z = np.asarray(Z, float)
+    rng_ = Z.max(axis=0) - Z.min(axis=0)
+    X = (Z - Z.min(axis=0)) / np.where(rng_ > 0, rng_, 1)
+    sd = X.std(axis=0)
+    R = np.corrcoef(X, rowvar=False)
+    c = sd * (1 - R).sum(axis=1)
+    return {k: total * c[i] / c.sum() for i, k in enumerate(KEYS)}
+
+
+RBO_P = 0.9      # persistence of rank-biased overlap: the first 10 ranks carry about 86% of the weight
+
+
 def compare(base_rows, alt_rows, label, ks=(10, 20)):
+    """Stability statistics of an alternative ranking against the primary one (2026-12-09, reviewer 7-8): Spearman's
+    rho and Kendall's tau_b over the herbs common to both, rank-biased overlap (top-weighted, ties by their expected
+    value) and top-k retention with tie-aware sets (herbs tied at the boundary all included, reported as retained of
+    the primary set). The Jaccard overlap and the pairwise flip rate were dropped: for equal-size sets the Jaccard
+    overlap is a function of the retention, and the flip rate equals (1 - tau_a)/2 up to ties."""
     bmap = {r["herb"]: r["score"] for r in base_rows}
     amap = {r["herb"]: r["score"] for r in alt_rows}
     common = sorted(set(bmap) & set(amap))
     a = [bmap[h] for h in common]
     b = [amap[h] for h in common]
     out = dict(analysis=label, n_herbs=len(common), spearman=round(stats.spearman(a, b), 3),
-               kendall_tau_b=round(stats.kendall_tau_b(a, b), 3),
-               pairwise_flip_rate=round(stats.pairwise_flip_rate(a, b), 3))
+               kendall_tau_b=round(stats.kendall_tau_b(a, b), 3), rbo=round(stats.rbo(a, b, RBO_P), 3))
     for k in ks:
-        bt = stats.top_k([bmap[h] for h in bmap], list(bmap), k)
-        at = stats.top_k([amap[h] for h in amap], list(amap), k)
-        out[f"top{k}_retained"] = f"{stats.retention(bt, at)}/{k}"
-        out[f"top{k}_jaccard"] = round(stats.jaccard(bt, at), 3)
+        bt = stats.top_k_tied(list(bmap.values()), list(bmap), k)
+        at = stats.top_k_tied(list(amap.values()), list(amap), k)
+        out[f"top{k}_retained"] = f"{stats.retention(bt, at)}/{len(bt)}"
     return out
 
 
@@ -60,7 +119,8 @@ def weight_sensitivity(rows, cfg):
     w0 = cfg["index"]["weights"]
     base = score(copy.deepcopy(rows), w0)
     res = []
-    for label, w in weights_scenarios(w0, cfg):
+    Z = np.array([[r["z" + k] for k in KEYS] for r in base], float)
+    for label, w in weights_scenarios(w0, cfg, Z):
         alt = score(copy.deepcopy(rows), w)
         r = compare(base, alt, label)
         r["weights"] = " ".join(f"{k}={w[k]:.1f}" for k in KEYS)
@@ -70,14 +130,14 @@ def weight_sensitivity(rows, cfg):
     d = cfg["sensitivity"]["perturbation"]
     rhos, t10 = [], []
     bscores = [r["score"] for r in sorted(base, key=lambda x: x["herb"])]
-    bt10 = stats.top_k([r["score"] for r in base], [r["herb"] for r in base], 10)
+    bt10 = stats.top_k_tied([r["score"] for r in base], [r["herb"] for r in base], 10)
     for _ in range(cfg["sensitivity"]["random_draws"]):
         f = rng.uniform(1 - d, 1 + d, size=6)
         w = {k: w0[k] * f[i] for i, k in enumerate(KEYS)}
         alt = score(copy.deepcopy(rows), w)
         ascores = [r["score"] for r in sorted(alt, key=lambda x: x["herb"])]
         rhos.append(stats.spearman(bscores, ascores))
-        t10.append(stats.retention(bt10, stats.top_k([r["score"] for r in alt], [r["herb"] for r in alt], 10)))
+        t10.append(stats.retention(bt10, stats.top_k_tied([r["score"] for r in alt], [r["herb"] for r in alt], 10)))
     dist = dict(analysis=f"{cfg['sensitivity']['random_draws']} random ±{int(d * 100)}% draws (seed {cfg['sensitivity']['random_draws_seed']})",
                 spearman_median=round(float(np.median(rhos)), 3), spearman_p05=round(float(np.percentile(rhos, 5)), 3),
                 spearman_min=round(float(np.min(rhos)), 3),
@@ -93,6 +153,9 @@ def ablation(rows, cfg):
         w = {**w0, k: 0}
         alt = score(copy.deepcopy(rows), w)
         out.append(compare(base, alt, f"without {k}"))
+    # 2026-12-09 (reviewer 7-17): efficacy and pattern coverage are collinear, so the efficacy channel is removed whole
+    alt = score(copy.deepcopy(rows), {**w0, "E": 0, "P": 0})
+    out.append(compare(base, alt, "without E and P (efficacy channel)"))
     return out
 
 

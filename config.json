@@ -83,6 +83,13 @@
     "kiom_permutations": 10000,
     "kiom_permutation_seed": 20261004
   },
+  "second_revision": {
+    "rank_draws": 100000,
+    "passage_bootstrap": 2000,
+    "frequency_permutations": 10000,
+    "meridian_null_draws": 10000,
+    "seed": 20261209
+  },
   "acupoints": {
     "names": "data/acupoint_names.csv"
   },

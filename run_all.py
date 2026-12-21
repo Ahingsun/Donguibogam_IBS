@@ -27,9 +27,11 @@ import openpyxl  # noqa: E402
 import acupoints  # noqa: E402
 import adjudication  # noqa: E402
 import figures  # noqa: E402
+import rating_design  # noqa: E402
 import sensitivity as sens  # noqa: E402
 import statements  # noqa: E402
 import stats  # noqa: E402
+import uncertainty as unc  # noqa: E402
 from annotate import annotate, load_patterns  # noqa: E402
 from common import load_config, md5, norm, path, read_csv, sha256, write_csv  # noqa: E402
 from corpus import parse, source_manifest  # noqa: E402
@@ -249,7 +251,11 @@ def main():
     # tiers (2026-10-10): no differentiation (tier 2 counts 1), and tier 1 only (the Rome V core definition)
     run_alt("tiers: tier-2 mentions weighted 1 (no differentiation)", weight2=1.0, universe=universe)
     t1_ids = [d for d in final if tier[d] == 1]
-    run_alt(f"tiers: tier 1 only, Rome V core ({len(t1_ids)} units)", ids=t1_ids, universe=universe)
+    s_t1 = run_alt(f"tiers: tier 1 only, Rome V core ({len(t1_ids)} units)", ids=t1_ids, universe=universe)
+    # second revision (2026-12-09, reviewer 6-1): tier 2 alone, every mention counted once as in the tier-1 ranking
+    t2_ids = [d for d in final if tier[d] == 2]
+    s_t2 = run_alt(f"tiers: tier 2 only ({len(t2_ids)} units, each mention counted once)", ids=t2_ids, weight2=1.0,
+                   universe=universe)
     # dysentery rule A (2026-10-10): add back the chronic or functional-looking dysentery units whose own text names
     # no blood or pus (weighted as tier 2)
     fin = set(final)
@@ -301,6 +307,42 @@ def main():
     stf = score(tf, w0)
     alt.append(sens.compare(base, stf, "TF-IDF specificity (F = ln(1+f)·ln(N/df), rescaled)"))
     rank_table["TF-IDF"] = {r["herb"]: r["rank"] for r in stf}
+    # second revision (2026-12-09): the corpus of the language-model first pass (reviewer 7-18), other caps (7-2),
+    # missing meridian information (7-2) and efficacy and pattern coverage as one channel (7-3). Rows after this point
+    # are not in the rank table of fig3 and Fig. 2b.
+    S2 = []                                   # (section, quantity, value) for 52_index_summary.csv
+
+    def note(section, quantity, value):
+        S2.append(dict(section=section, quantity=quantity, value=value))
+
+    fp = unc.first_pass(dids)
+    s_fp = None
+    if fp is not None:
+        ai_ids = [d for d in dids if fp.get(d, (False, None))[0]]
+        n_diff = sum(1 for d in dids if d in fp and fp[d][0] != (d in fin))
+        occ_ai = [(statements.unit_of(d, byid), 1.0 if fp[d][1] == 1 else w2) for d in ai_ids]
+        r2, _ = herb_features(statements.reduced_units(ai_ids, byid), U, lex, mk, D, cfg, occ_units=occ_ai,
+                              universe=universe)
+        s_fp = score(r2, w0)
+        alt.append(sens.compare(base, s_fp, f"corpus: language-model first pass ({len(ai_ids)} units, "
+                                            f"{n_diff} decisions differing from the final)"))
+        r2, _ = herb_features(statements.reduced_units(ai_ids, byid), U, lex, mk, D, cfg, occ_units=occ_ai)
+        s_fp2 = score(r2, w0)
+        alt.append(sens.compare(base, s_fp2, f"corpus: language-model first pass, herb universe recomputed "
+                                             f"({len(s_fp2)} herbs)"))
+        u_fp = {r["herb"] for r in s_fp2}
+        note("first pass", "decision units with a first-pass label", sum(1 for d in dids if d in fp))
+        note("first pass", "units included by the first pass", len(ai_ids))
+        note("first pass", "tier-1 units of the first pass", sum(1 for d in ai_ids if fp[d][1] == 1))
+        note("first pass", "decisions differing from the final", n_diff)
+        note("first pass", "included by the first pass, excluded in the final", sum(1 for d in ai_ids if d not in fin))
+        note("first pass", "excluded by the first pass, included in the final", sum(1 for d in final if not fp.get(d, (False,))[0]))
+        note("first pass", "herbs of the recomputed universe not in the primary universe", "|".join(sorted(u_fp - set(universe))))
+        note("first pass", "herbs of the primary universe not in the recomputed universe", "|".join(sorted(set(universe) - u_fp)))
+    caps = {"E": cfg["index"]["efficacy_cap"], "M": cfg["index"]["meridian_cap"], "P": cfg["index"]["pattern_cap"]}
+    miss_v, miss_moves, mean_zm = unc.missing_variants(rows, w0)
+    for label, s2 in unc.cap_variants(rows, w0, caps) + miss_v + unc.ep_variants(rows, w0):
+        alt.append(sens.compare(base, s2, label))
     write_csv("outputs/18_alternative_rules_and_corpora.csv", alt)
     write_csv("outputs/19_enrichment.csv", sens.enrichment(base, info["passage_counts"], corpus_doc, len(FU), n_clin))
     ks, kd = sens.kiom_comparison(base, load_meridian_sources(cfg), cfg["index"]["meridian_targets"], cfg)
@@ -317,6 +359,132 @@ def main():
     if len(common) > 2:
         log(f"[compare] submitted vs new, common herbs {len(common)}: Spearman "
             f"{stats.spearman([oldrank[r['herb']] for r in common], [r['score'] for r in common]):.3f}")
+
+    # ---------------------------------------------------------------- 6b second revision (2026-12-09)
+    # Uncertainty of the ranking and properties of the index requested by reviewers 6 and 7 (src/uncertainty.py), and
+    # design-based summaries of the independent rating (src/rating_design.py). Outputs 50-66.
+    sr = cfg["second_revision"]
+    # tier rankings per herb (6-1)
+    rt1 = {r["herb"]: r for r in s_t1}
+    rt2 = {r["herb"]: r for r in s_t2}
+    rfp = {r["herb"]: r["rank"] for r in s_fp} if s_fp else {}
+    write_csv("outputs/50_tier_rankings.csv",
+              [dict(herb=r["herb"], rank=r["rank"], score=round(r["score"], 2), f=r["f"],
+                    f_tier1=rt1[r["herb"]]["f"], f_tier2=rt2[r["herb"]]["f"],
+                    rank_tier1_only=rt1[r["herb"]]["rank"], score_tier1_only=round(rt1[r["herb"]]["score"], 2),
+                    rank_tier2_only=rt2[r["herb"]]["rank"], score_tier2_only=round(rt2[r["herb"]]["score"], 2),
+                    rank_first_pass=rfp.get(r["herb"], "")) for r in base])
+    for k in (5, 10, 20):
+        bt = stats.top_k_tied([r["score"] for r in base], [r["herb"] for r in base], k)
+        for lab, ss in (("tier 1 only", s_t1), ("tier 2 only", s_t2)):
+            at = stats.top_k_tied([r["score"] for r in ss], [r["herb"] for r in ss], k)
+            note("tiers", f"top {k} ({len(bt)} herbs with ties): retained in the {lab} ranking", f"{stats.retention(bt, at)}/{len(bt)}")
+    a1 = [rt1[r["herb"]]["score"] for r in base]
+    a2 = [rt2[r["herb"]]["score"] for r in base]
+    note("tiers", "Spearman tier 1 only vs tier 2 only", round(stats.spearman(a1, a2), 3))
+    note("tiers", "Kendall tau_b tier 1 only vs tier 2 only", round(stats.kendall_tau_b(a1, a2), 3))
+    note("tiers", "herbs with no tier-1 mention", sum(1 for r in base if rt1[r["herb"]]["f"] == 0))
+    note("tiers", "herbs with no tier-2 mention", sum(1 for r in base if rt2[r["herb"]]["f"] == 0))
+
+    # rank intervals (6-3, 7-7, 7-8) and weight-free order (7-4)
+    bounds, pairs = unc.rank_bounds(base, w0, cfg["sensitivity"]["worst_case_deltas"])
+    par, par_sum = unc.pareto(base)
+    draws, adjrev, dsum = unc.weight_draws(base, w0, cfg, sr["rank_draws"])
+    hidx = {r["herb"]: i for i, r in enumerate(base)}
+    pas = sorted({statements.parent_of(d) for d in final})
+    pidx = {p: i for i, p in enumerate(pas)}
+    Mx = np.zeros((len(pas), len(base)))
+    own = {}
+    for d, (u, wgt) in zip(final, occ_base):
+        cnt = {}
+        for h in unit_mentions(u, lex, mk):
+            cnt[h] = cnt.get(h, 0) + wgt
+        own[d] = cnt
+        for h, c in cnt.items():
+            if h in hidx:
+                Mx[pidx[statements.parent_of(d)], hidx[h]] += c
+    boot = unc.passage_bootstrap(base, w0, Mx, sr["passage_bootstrap"], sr["seed"])
+    write_csv("outputs/51_rank_uncertainty_by_herb.csv",
+              [dict(herb=r["herb"], rank=r["rank"], score=round(r["score"], 2), **bounds[r["herb"]],
+                    **{k: v for k, v in par[r["herb"]].items()},
+                    **{k: (round(v, 4) if isinstance(v, float) else v) for k, v in draws[r["herb"]].items()},
+                    **{k: (round(v, 1) if isinstance(v, float) else v) for k, v in boot[r["herb"]].items()})
+               for r in base])
+    write_csv("outputs/53_adjacent_reversal_probability.csv", adjrev)
+    for d, (ordered, total) in pairs.items():
+        note("rank intervals", f"non-tied herb pairs ordered for every weight vector within ±{int(d * 100)}%",
+             f"{ordered}/{total} ({100 * ordered / total:.1f}%)")
+    note("rank intervals", "herb pairs", par_sum["pairs"])
+    note("rank intervals", "herb pairs ordered by Pareto dominance (every non-negative weight vector)",
+         f"{par_sum['dominance_ordered']}/{par_sum['pairs']} ({100 * par_sum['dominance_ordered'] / par_sum['pairs']:.1f}%)")
+    note("rank intervals", "herb pairs with identical component values", par_sum["identical"])
+    for k, v in dsum.items():
+        note("weight draws", k, v)
+    note("weight draws", "check: Spearman median of the first 1,000 draws equals 11_weight_random_draws.csv",
+         "yes" if abs(dsum["first1000_spearman_median"] - wdist["spearman_median"]) < 1e-9 else "NO")
+    note("passage bootstrap", "included passages resampled", len(pas))
+    note("passage bootstrap", "replicates", sr["passage_bootstrap"])
+
+    # dependence of the components and interpretation of the weights (7-3, 7-4), single-axis bounds (7-19)
+    comp, dsumm, cpairs = unc.design_extras(base, w0)
+    write_csv("outputs/54_component_dependence.csv", comp)
+    write_csv("outputs/55_component_pairs_spearman.csv", cpairs)
+    for k, v in dsumm.items():
+        note("component dependence", k, v)
+    write_csv("outputs/56_exchange_rates.csv", unc.exchange_rates(w0, caps, info["fmax"]))
+    write_csv("outputs/57_single_axis_bounds.csv", unc.axis_bounds(cfg, w0, caps, base))
+    for lab, w in (("rank-order-centroid", sens.roc_weights(w0)),):
+        note("weights", f"{lab} weights", " ".join(f"{k}={w[k]:.1f}" for k in unc.KEYS))
+    Zb = np.array([[r["z" + k] for k in unc.KEYS] for r in base], float)
+    for lab, w in (("entropy", sens.entropy_weights(Zb)), ("CRITIC", sens.critic_weights(Zb))):
+        note("weights", f"{lab} weights", " ".join(f"{k}={w[k]:.1f}" for k in unc.KEYS))
+    note("index", "highest observed score", round(base[0]["score"], 1))
+    note("index", "herbs with both a requisite designation and a tonification listing",
+         sum(1 for r in base if r["zR"] == 1 and r["zT"] == 1))
+    note("index", "f_max (largest tier-weighted frequency among the scored herbs)", info["fmax"])
+    for k, col in (("k", "k"), ("m", "m_target"), ("p", "p")):
+        note("index", f"largest {k} among the scored herbs", max(r[col] for r in base))
+    note("index", "herbs with k >= 3 / m >= 3 / p >= 4",
+         f"{sum(r['k'] >= 3 for r in base)} / {sum(r['m_target'] >= 3 for r in base)} / {sum(r['p'] >= 4 for r in base)}")
+    note("index", "distinct axis sets among the scored herbs", len({r["axes"] for r in base}))
+    note("index", "axis sets mapping to more than one value of p",
+         sum(1 for a in {r["axes"] for r in base} if len({r["p"] for r in base if r["axes"] == a}) > 1))
+    top21 = [r for r in base if r["rank"] <= 21]
+    note("index", "leading herbs (rank <= 21) with zE = zP = 1",
+         f"{sum(1 for r in top21 if r['zE'] == 1 and r['zP'] == 1)}/{len(top21)}")
+
+    # design-based benchmark for analyses that change only the frequency component (7-8)
+    fb = unc.frequency_benchmark(base, w0, sr["frequency_permutations"], sr["seed"])
+    for k, v in fb.items():
+        note("frequency benchmark", k, v)
+    zf_only = ("corpus:", "tiers:", "frequency =", "TF-IDF")
+    write_csv("outputs/58_frequency_benchmark.csv",
+              [dict(analysis="z_F set to 0", spearman=fb["zero"], damage_index=round(unc.damage(fb["zero"], fb["permuted_mean"]), 2)),
+               dict(analysis=f"z_F permuted across herbs (mean of {fb['n_perm']})", spearman=fb["permuted_mean"], damage_index=1.0),
+               dict(analysis="z_F reversed", spearman=fb["reversed"], damage_index=round(unc.damage(fb["reversed"], fb["permuted_mean"]), 2))] +
+              [dict(analysis=a["analysis"], spearman=a["spearman"], damage_index=round(unc.damage(a["spearman"], fb["permuted_mean"]), 2))
+               for a in alt if a["analysis"].startswith(zf_only) and "universe recomputed" not in a["analysis"]])
+
+    # meridians against chance (7-20) and missing meridian information (7-2)
+    mch, msrc = unc.meridian_chance(base, cfg, sr["meridian_null_draws"], sr["seed"])
+    mrows = mch + [dict(group=f"mean z_M, meridians from {r['source']}", herbs=r["herbs"], mean_zM=r["mean_zM"])
+                   for r in msrc]
+    write_csv("outputs/59_meridian_chance.csv", mrows, fieldnames=list(dict.fromkeys(k for r in mrows for k in r)))
+    write_csv("outputs/60_missing_meridian_information.csv", miss_moves)
+    note("missing meridian information", "mean z_M of the herbs with meridian information", round(mean_zm, 3))
+
+    # independent rating: design table, weighted confusion table, totals, weighted agreement (7-9)
+    per_d2, design = rating_design.load(cfg)
+    if per_d2:
+        sys.path.insert(1, HERE)
+        import run_d2
+        post_rule = run_d2.post_rating_rule_units(cfg, byid)
+        codes = {u: d.get("제외코드", "") for u, d in dec.items()}
+        write_csv("outputs/61_rating_strata.csv", rating_design.strata_table(per_d2, design))
+        rsum, rshort = rating_design.summary(per_d2, design, final, post_rule, codes, cfg["d2"]["seed"], cfg["d2"]["bootstrap"])
+        write_csv("outputs/62_rating_summary.csv", [dict(quantity=k, value=v) for k, v in rsum.items()])
+        write_csv("outputs/63_rating_shortfall.csv", rshort)
+    write_csv("outputs/64_tier_associations.csv", unc.tier1_associations(decision_rows))
 
     # ---------------------------------------------------------------- 7 prescriptions
     hs = {r["herb"]: r["score"] for r in base}
@@ -341,6 +509,52 @@ def main():
             f"+{len(pres) - len(formulas)} single-herb remedies); "
             f"Spearman zero vs scored-only {stats.spearman(a, b):.3f}; "
             f"dose-weighted available for {len(dd)}" + (f", Spearman {stats.spearman([x for x, _ in dd], [y for _, y in dd]):.3f}" if len(dd) > 2 else ""))
+    # second revision (2026-12-09, reviewer 7-6): all formula entries with the number of (unscored) constituents,
+    # the leave-one-formula-out score, the relative-dose score and formulas of identical composition (7-15)
+    ref = unc.reference_doses(U, composer)
+    rd = unc.relative_dose_scores(pres, hs, ref)
+    lofo = unc.lofo_formula_scores(pres, base, w0, own)
+    same = unc.composition_groups(pres)
+    fx = [dict(p, score_lofo=lofo.get(p["unit_id"], ""), score_reldose=rd.get(p["unit_id"], "")) for p in formulas]
+    ranks = {k: unc.rank_desc([p[k] for p in fx]) for k in ("score_zero", "score_scored", "score_lofo", "score_reldose")}
+    write_csv("outputs/65_formulas_all.csv",
+              [dict(rank=ranks["score_zero"][i], prescription=p["prescription"], unit_id=p["unit_id"], source=p["source"],
+                    n_constituents=p["n_constituents"], n_unscored=p["n_constituents"] - p["n_scored"],
+                    score_zero=round(p["score_zero"], 1), score_scored=round(p["score_scored"], 1),
+                    rank_scored=ranks["score_scored"][i],
+                    score_lofo=round(p["score_lofo"], 1) if p["score_lofo"] != "" else "", rank_lofo=ranks["score_lofo"][i],
+                    score_reldose=round(p["score_reldose"], 1) if p["score_reldose"] != "" else "",
+                    rank_reldose=ranks["score_reldose"][i],
+                    score_dose_raw=round(p["score_dose"], 1) if p["score_dose"] != "" else "",
+                    bowel_habit=p["bowel_habit"], from_tier1_unit=p["from_tier1_unit"],
+                    in_final_passages=p["in_final_passages"], identical_composition=same.get(p["unit_id"], ""),
+                    constituents=p["constituents"]) for i, p in enumerate(fx)])
+    strat = []
+    for k in ("score_zero", "score_scored", "score_lofo", "score_reldose"):
+        groups = {}
+        for p in fx:
+            if p[k] == "":
+                continue
+            for v in (p["bowel_habit"].split("|") if p["bowel_habit"] else ["(none)"]):
+                groups.setdefault(v, []).append(p)
+        for g in sorted(groups):
+            for i, p in enumerate(sorted(groups[g], key=lambda p: (-p[k], p["prescription"]))[:5], 1):
+                strat.append(dict(score=k, stratum=g, rank_in_stratum=i, prescription=p["prescription"],
+                                  value=round(p[k], 1), n_constituents=p["n_constituents"],
+                                  n_unscored=p["n_constituents"] - p["n_scored"], n_in_stratum=len(groups[g]),
+                                  unit_id=p["unit_id"]))
+    write_csv("outputs/66_formulas_by_bowel_habit_alternatives.csv", strat)
+    for k in ("score_scored", "score_lofo", "score_reldose"):
+        xy = [(p["score_zero"], p[k]) for p in fx if p[k] != ""]
+        note("formulas", f"Spearman score_zero vs {k} (formulas with a value)",
+             f"{stats.spearman([x for x, _ in xy], [y for _, y in xy]):.3f} (n = {len(xy)})")
+    note("formulas", "formula entries", len(fx))
+    note("formulas", "formulas whose entry is an included unit (self-contribution removed)",
+         sum(1 for p in fx if p["in_final_passages"] == "yes"))
+    note("formulas", "herbs with a reference dose (median over formula entries of the clinical chapters)", len(ref))
+    note("formulas", "formulas sharing their composition with another", len(same))
+
+    write_csv("outputs/52_index_summary.csv", S2)
 
     # ---------------------------------------------------------------- 8 acupoints
     acu = acupoints.extract(U, sections_final, D)
@@ -394,7 +608,7 @@ def main():
     manifest = dict(version=cfg["version"], run_started=run_started, status=status, python=sys.version.split()[0],
                     platform=platform.platform(), numpy=np.__version__, openpyxl=openpyxl.__version__,
                     source_texts=source_manifest(cfg), source_texts_sha256=source_manifest(cfg, sha256),
-                    inputs=inputs, code=code, seeds=cfg["sensitivity"],
+                    inputs=inputs, code=code, seeds=dict(cfg["sensitivity"], second_revision=cfg["second_revision"]),
                     counts=counts)
     json.dump(manifest, open(out("manifest.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     open(out("run_log.txt"), "w", encoding="utf-8").write("\n".join(LOG) + "\n")
